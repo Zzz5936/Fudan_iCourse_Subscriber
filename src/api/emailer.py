@@ -2,7 +2,7 @@ import re
 import os
 import smtplib
 import time
-import uuid
+import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 from io import BytesIO
@@ -294,8 +294,12 @@ def _resolve_src(url: str, img_data: bytes | None,
                  cid_images: dict | None) -> str:
     """Return a CID reference if embedding, otherwise the original URL."""
     if cid_images is not None and img_data:
-        cid = f"latex-{uuid.uuid4().hex[:12]}"
-        cid_images[cid] = img_data
+        # One MIME part per distinct formula.  A uuid CID per occurrence made
+        # a formula-heavy email carry hundreds of duplicate inline parts
+        # (QQ listed 482 of them as attachments); a stable hash lets repeated
+        # formulas (x, y, T, 5, ...) share a single CID across lectures.
+        cid = "latex-" + hashlib.md5(url.encode("utf-8")).hexdigest()[:12]
+        cid_images.setdefault(cid, img_data)
         return f"cid:{cid}"
     return url
 
@@ -485,8 +489,10 @@ class Emailer:
         for cid, png_data in cid_images.items():
             img_part = MIMEImage(png_data, "png")
             img_part.add_header("Content-ID", f"<{cid}>")
-            img_part.add_header("Content-Disposition", "inline",
-                                filename=f"{cid}.png")
+            # No filename on inline parts: QQ Mail counts any inline image
+            # with a filename in its attachment list.  The Content-ID alone
+            # is enough for every mail client to render the formula inline.
+            img_part.add_header("Content-Disposition", "inline")
             msg_related.attach(img_part)
 
         msg.attach(msg_related)
