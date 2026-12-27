@@ -25,6 +25,7 @@ per course plus a file copy.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 
 from src.runtime import config
@@ -36,6 +37,31 @@ PPT_DIR = os.path.join(ARCHIVE_DIR, "ppt")
 # GitHub rejects blobs over 100 MB; decks are capped by PPT_EXPORT_MAX_MB (15
 # by default), so this only guards against a mis-set budget.
 MAX_DECK_BYTES = 90 * 1024 * 1024
+
+_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+_SECTION_RE = re.compile(r"第\s*(\d+)\s*(?:[-–—~～至]\s*\d+)?\s*节")
+
+
+def lecture_sort_key(lec: dict) -> tuple[str, int, int]:
+    """Chronological key for a lecture row: date, first period, sub_id.
+
+    ``sub_id`` is an internal iCourse id and is NOT chronological — make-up
+    lectures and re-published recordings get a new, larger id, so ordering
+    by ``CAST(sub_id AS INTEGER)`` put 2026-10-10 after 2026-12-16 and
+    2026-09-20 at the end of the term.  Prefer the date embedded in
+    ``sub_title`` (the ``date`` column is back-filled inconsistently), then
+    the first period number ("第8-9节" → 8), then the numeric sub_id.
+    """
+    sub_title = lec.get("sub_title") or ""
+    m = _DATE_RE.search(sub_title)
+    date = m.group(1) if m else (lec.get("date") or "")
+    sm = _SECTION_RE.search(sub_title)
+    section = int(sm.group(1)) if sm else 99
+    try:
+        sid = int(str(lec.get("sub_id") or "0"))
+    except (TypeError, ValueError):
+        sid = 0
+    return (date or "9999-99-99", section, sid)
 
 
 def _safe_filename(title: str) -> str:
@@ -60,7 +86,12 @@ def build_course_markdown(course_title: str, teacher: str,
         title = lec.get("sub_title") or lec["sub_id"]
         lines.append(f"## {title} ({lec.get('date') or ''})")
         lines.append("")
-        lines.append((lec.get("summary") or "").strip())
+        summary = (lec.get("summary") or "").strip()
+        if not summary:
+            # Keep the lecture slot in the outline so the archive never
+            # silently drops a week just because its summary is missing.
+            summary = "> （本讲暂无总结：尚未处理或没有可转写的回放内容）"
+        lines.append(summary)
         lines.append("")
         lines.append("---")
         lines.append("")
@@ -80,14 +111,20 @@ def _reset_markdown_dir() -> None:
 
 
 def course_lectures(db, course_id: str) -> list[dict]:
-    """Every summarised lecture of one course, in lecture order."""
+    """Every lecture of one course, in chronological lecture order.
+
+    Includes lectures whose summary is still missing (placeholder in the
+    markdown), so a not-yet-processed week is an empty slot rather than a
+    silent gap in the archive.
+    """
     rows = db.conn.execute(
         """SELECT sub_id, sub_title, date, summary FROM lectures
-            WHERE course_id = ? AND summary IS NOT NULL
-            ORDER BY CAST(sub_id AS INTEGER) ASC""",
+            WHERE course_id = ?""",
         (course_id,),
     ).fetchall()
-    return [dict(r) for r in rows]
+    lectures = [dict(r) for r in rows]
+    lectures.sort(key=lecture_sort_key)
+    return lectures
 
 
 def write_course_markdown(db, course_id: str, out_dir: str) -> dict:
@@ -117,8 +154,7 @@ def _export_course_markdown(db) -> list[dict]:
     courses = db.conn.execute(
         """SELECT c.course_id, c.title, c.teacher,
                   (SELECT COUNT(*) FROM lectures l
-                    WHERE l.course_id = c.course_id
-                      AND l.summary IS NOT NULL) AS lecture_count
+                    WHERE l.course_id = c.course_id) AS lecture_count
              FROM courses c
             ORDER BY c.title"""
     ).fetchall()

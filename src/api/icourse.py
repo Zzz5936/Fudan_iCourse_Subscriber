@@ -92,6 +92,24 @@ def download_ppt_image(client: "ICourseClient", item: dict,
                 raise RuntimeError(
                     f"short read: {len(buf)} of {expected} bytes"
                 )
+            # An expired signed URL can answer HTTP 200 with an HTML/JSON
+            # error page.  Reject anything that is not an image so the
+            # caller's URL-refresh fallback can kick in.
+            head = bytes(buf[:16])
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            looks_like_image = (
+                content_type.startswith("image/")
+                or head.startswith(b"\x89PNG\r\n\x1a\n")
+                or head.startswith(b"\xff\xd8\xff")
+                or head.startswith(b"GIF87a")
+                or head.startswith(b"GIF89a")
+                or head.startswith(b"BM")
+                or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+            )
+            if not looks_like_image:
+                raise RuntimeError(
+                    f"non-image response ({content_type or 'unknown type'})"
+                )
             return bytes(buf)
         except Exception as e:                          # noqa: BLE001
             print(f"[PPTFetcher] image retry {attempt}/{max_attempts} "

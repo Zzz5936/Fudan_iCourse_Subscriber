@@ -185,7 +185,7 @@ def build_lecture_pptx(client: "ICourseClient", db: "Database",
               f"{config.PPT_EXPORT_MAX_SLIDES}", flush=True)
         rows = rows[:config.PPT_EXPORT_MAX_SLIDES]
 
-    slide_bytes = _resolve_slide_bytes(client, sub_id, rows)
+    slide_bytes = _resolve_slide_bytes(client, sub_id, rows, db=db)
 
     raw_images: list[bytes] = []
     notes: list[str] = []
@@ -236,8 +236,30 @@ def build_lecture_pptx(client: "ICourseClient", db: "Database",
     return out_path
 
 
+def _is_image_bytes(data: bytes | None) -> bool:
+    """True when *data* decodes as an image (PIL verify)."""
+    if not data:
+        return False
+    try:
+        with Image.open(BytesIO(data)) as im:
+            im.verify()
+        return True
+    except Exception:                                  # noqa: BLE001
+        return False
+
+
+def _course_id_for(db, sub_id: str) -> str:
+    try:
+        row = db.conn.execute(
+            "SELECT course_id FROM lectures WHERE sub_id = ?", (sub_id,)
+        ).fetchone()
+        return str(row["course_id"]) if row else ""
+    except Exception:                                   # noqa: BLE001
+        return ""
+
+
 def _resolve_slide_bytes(client: "ICourseClient", sub_id: str,
-                         rows: list[dict]) -> dict[int, bytes]:
+                         rows: list[dict], db=None) -> dict[int, bytes]:
     """Return {page_num: image bytes} for the deck's rows.
 
     Fresh lectures already had their deduplicated screenshots cached to disk
@@ -245,22 +267,37 @@ def _resolve_slide_bytes(client: "ICourseClient", sub_id: str,
     deduplicated in an earlier run need an HTTP round-trip.  Those are
     fetched concurrently — the same pattern as the OCR image pool — with the
     retrying ``download_ppt_image`` helper.
+
+    The ``pptimgurl`` stored in the database is a signed CDN URL; for old
+    lectures it can have expired (the request then succeeds with an HTML
+    error page, which PIL rejects as ``UnidentifiedImageError``).  When a
+    page's stored URL fails to produce a valid image we refresh the lecture's
+    screenshot list from the API (``get_ppt_list``) and retry those pages
+    once with the fresh signed URLs.  Matching is done by ``created_sec``
+    (with the list index as fallback) because the page numbering in the DB
+    is derived from the same API order.
     """
     found: dict[int, bytes] = {}
     missing: list[dict] = []
     for row in rows:
         page_num = int(row.get("page_num") or 0)
         data = ppt_slide_cache.load_page(sub_id, page_num)
-        if data:
+        if _is_image_bytes(data):
             found[page_num] = data
         else:
             missing.append(row)
 
     cached_n = len(found)
     downloaded_n = 0
-    if missing:
+    failed_rows: list[dict] = []
+
+    def _download(batch: list[dict]) -> None:
+        """Fill ``found`` for *batch*; append failures to ``failed_rows``."""
+        nonlocal downloaded_n
+        if not batch:
+            return
         workers = max(1, min(config.PPT_EXPORT_DOWNLOAD_WORKERS,
-                             len(missing)))
+                             len(batch)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
                 pool.submit(
@@ -268,7 +305,7 @@ def _resolve_slide_bytes(client: "ICourseClient", sub_id: str,
                     {"pptimgurl": row.get("pptimgurl"),
                      "page_num": row.get("page_num")},
                 ): row
-                for row in missing
+                for row in batch
             }
             for fut in as_completed(futures):
                 row = futures[fut]
@@ -276,13 +313,57 @@ def _resolve_slide_bytes(client: "ICourseClient", sub_id: str,
                     data = fut.result()
                 except Exception:                       # noqa: BLE001
                     data = None
-                if data:
+                if _is_image_bytes(data):
                     found[int(row.get("page_num") or 0)] = data
                     downloaded_n += 1
+                else:
+                    failed_rows.append(row)
+
+    _download(missing)
+
+    if failed_rows:
+        course_id = _course_id_for(db, sub_id) if db is not None else ""
+        fresh_items: list[dict] = []
+        if course_id:
+            try:
+                fresh_items = client.get_ppt_list(course_id, sub_id)
+            except Exception as e:                      # noqa: BLE001
+                print(f"    [PPT] refresh screenshot list failed for "
+                      f"{sub_id}: {type(e).__name__}: {e}", flush=True)
+        if fresh_items:
+            by_sec = {int(r.get("created_sec") or 0):
+                      int(r.get("page_num") or 0) for r in rows}
+            refreshed = 0
+            retry_rows: list[dict] = []
+            for idx, item in enumerate(fresh_items, start=1):
+                sec = int(item.get("created_sec") or 0)
+                pn = by_sec.get(sec, idx)
+                retry_rows.append({
+                    "page_num": pn,
+                    "created_sec": sec,
+                    "pptimgurl": item.get("pptimgurl"),
+                })
+            # Only retry pages that actually failed above.
+            failed_pages = {int(r.get("page_num") or 0) for r in failed_rows}
+            retry_rows = [r for r in retry_rows
+                          if int(r["page_num"]) in failed_pages]
+            refreshed = len(retry_rows)
+            if refreshed:
+                print(f"    [PPT] refreshed {refreshed} stale screenshot "
+                      f"URL(s) for {sub_id}", flush=True)
+            before = len(found)
+            failed_rows = []
+            # Keep rows whose page was not refreshed as still failed; they
+            # are simply skipped by the caller.
+            _download([r for r in retry_rows
+                       if int(r["page_num"]) not in found])
+            if len(found) > before:
+                print(f"    [PPT] recovered {len(found) - before} slide(s) "
+                      f"with fresh URLs", flush=True)
 
     print(f"    [PPT] slides ready: {len(found)}/{len(rows)} "
           f"({cached_n} cached from this run, {downloaded_n} downloaded, "
-          f"{len(missing) - downloaded_n} failed)", flush=True)
+          f"{len(rows) - len(found)} failed)", flush=True)
     return found
 
 
