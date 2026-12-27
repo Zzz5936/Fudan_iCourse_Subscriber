@@ -26,6 +26,14 @@ on:
 permissions:
   contents: write
 
+# Serialise with the other workflows that read/write the data branch.  A
+# Course Archive run must see the DB *after* an in-flight check run deployed
+# its newest summaries, otherwise the rebuilt Markdown silently misses the
+# lecture that was just summarised.
+concurrency:
+  group: icourse-data
+  cancel-in-progress: false
+
 jobs:
   archive:
     runs-on: ubuntu-latest

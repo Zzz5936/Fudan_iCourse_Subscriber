@@ -231,6 +231,24 @@ jobs:
           if [ -d "${GITHUB_WORKSPACE}/archive/ppt" ]; then
             cp -a "${GITHUB_WORKSPACE}/archive/ppt/." archive/ppt/
           fi
+
+          # Also fold in the decks already archived on the per-course
+          # branches.  Decks built before the archive branch existed (or by
+          # the Course Archive > backfill workflow) live there, not in this
+          # run's ppt_export directory; without this the global archive only
+          # ever contained decks from the runs after the archive feature.
+          for ref in $(git ls-remote --heads origin 'course-*' | awk '{print $2}'); do
+            git fetch -q --depth=1 origin "$ref" 2>/dev/null || continue
+            rm -rf /tmp/course_ppt
+            mkdir -p /tmp/course_ppt
+            if git archive FETCH_HEAD ppt 2>/dev/null | tar -x -C /tmp/course_ppt 2>/dev/null; then
+              if [ -d /tmp/course_ppt/ppt ]; then
+                cp -a /tmp/course_ppt/ppt/. archive/ppt/
+                echo "Merged decks from $ref"
+              fi
+            fi
+          done
+
           git add -A
           if git diff --cached --quiet; then
             echo "Archive unchanged, nothing to push."

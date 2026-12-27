@@ -209,11 +209,12 @@ def _query_course(db: Database, course_id: str,
     rows = db.conn.execute(
         """SELECT sub_id, sub_title, date, summary
            FROM lectures
-           WHERE course_id = ? AND summary IS NOT NULL
-           ORDER BY CAST(sub_id AS INTEGER) ASC""",
+           WHERE course_id = ? AND summary IS NOT NULL""",
         (course_id,),
     ).fetchall()
     lectures = [dict(row) for row in rows]
+    from src.pipeline.archive import lecture_sort_key
+    lectures.sort(key=lecture_sort_key)
 
     if sub_ids:
         wanted = {str(s) for s in sub_ids}

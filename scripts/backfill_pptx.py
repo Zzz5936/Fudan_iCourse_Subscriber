@@ -36,7 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.data.database import Database  # noqa: E402
 from src.pipeline.archive import (  # noqa: E402
-    deck_filename, write_course_markdown,
+    deck_filename, lecture_sort_key, write_course_markdown,
 )
 from src.runtime.reporter import Reporter  # noqa: E402
 
@@ -137,11 +137,11 @@ def _lectures_of(db: Database, course_id: str,
                  sub_ids: set[str] | None) -> list[dict]:
     rows = db.conn.execute(
         """SELECT sub_id, sub_title, date, summary FROM lectures
-            WHERE course_id = ?
-            ORDER BY CAST(sub_id AS INTEGER) ASC""",
+            WHERE course_id = ?""",
         (course_id,),
     ).fetchall()
     lectures = [dict(r) for r in rows]
+    lectures.sort(key=lecture_sort_key)
     if sub_ids:
         lectures = [l for l in lectures if str(l["sub_id"]) in sub_ids]
     return lectures
@@ -204,7 +204,8 @@ def main() -> None:
     if coverage["summarized"] < coverage["lectures"]:
         print(f"[Warn] {course_title} 有 "
               f"{coverage['lectures'] - coverage['summarized']} 讲还没总结；"
-              f"先跑 Single Run 补齐，否则 md 会缺这些讲次。", flush=True)
+              f"md 会保留这些节次并标记为暂无总结，可先跑 Single Run 补齐。",
+              flush=True)
 
     existing = _existing_decks(args.existing_dir)
     if existing:
